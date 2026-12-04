@@ -40,6 +40,40 @@ CREATE TABLE IF NOT EXISTS attempts (
     output TEXT,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ci_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_job_id INTEGER,
+    sequence_json TEXT NOT NULL,
+    forbidden_json TEXT NOT NULL DEFAULT '[]',
+    process_limit INTEGER NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    plan_json TEXT,
+    conflict_json TEXT,
+    note TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ci_batch_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL REFERENCES ci_batches(id),
+    group_index INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    cases_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pid INTEGER,
+    duration_ms INTEGER,
+    started_at TEXT,
+    finished_at TEXT,
+    workdir TEXT,
+    result_json TEXT,
+    output TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(batch_id, group_index)
+);
 """
 
 _lock = threading.Lock()
@@ -141,3 +175,182 @@ def next_queued_job() -> sqlite3.Row | None:
             (_now(), row["id"]),
         )
         return row
+
+
+# ---------------------------------------------------------------------------
+# CI sharding batches (order-dependency workaround before the fix lands)
+# ---------------------------------------------------------------------------
+
+def list_verified_sequences(limit: int = 30) -> list[sqlite3.Row]:
+    """Reproduced jobs whose shortest sequence was item-wise verified.
+
+    The minimizer only marks a job ``reproduced`` after every retained
+    prefix passes single-deletion verification, so these are exactly the
+    "已逐项验证的复现序列" the CI page can load.
+    """
+    with connect() as conn:
+        return conn.execute(
+            """SELECT id, target, shortest_json, verification_json,
+                      baseline_fingerprint_json, note, created_at, updated_at
+               FROM jobs
+               WHERE status='reproduced' AND shortest_json IS NOT NULL
+               ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+
+def create_ci_batch(*, sequence: list[str], forbidden: list[list[str]],
+                   process_limit: int, timeout_seconds: int,
+                   status: str, source_job_id: int | None = None,
+                   plan: list[list[str]] | None = None,
+                   conflict: dict | None = None,
+                   note: str | None = None) -> int:
+    """Insert a CI batch in either ``planned`` or ``conflict`` state."""
+    ts = _now()
+    with _lock, connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO ci_batches(source_job_id, sequence_json,
+                                      forbidden_json, process_limit,
+                                      timeout_seconds, status, plan_json,
+                                      conflict_json, note,
+                                      created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                source_job_id,
+                json.dumps(sequence, ensure_ascii=False),
+                json.dumps(forbidden or [], ensure_ascii=False),
+                process_limit, timeout_seconds, status,
+                json.dumps(plan, ensure_ascii=False) if plan is not None else None,
+                json.dumps(conflict, ensure_ascii=False) if conflict else None,
+                note, ts, ts,
+            ),
+        )
+        return cur.lastrowid
+
+
+def get_ci_batch(batch_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM ci_batches WHERE id=?", (batch_id,)
+        ).fetchone()
+
+
+def list_ci_batches(limit: int = 50) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM ci_batches ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def create_ci_batch_with_groups(*, sequence: list[str],
+                               forbidden: list[list[str]],
+                               process_limit: int, timeout_seconds: int,
+                               groups: list[list[str]],
+                               source_job_id: int | None = None,
+                               note: str | None = None) -> int:
+    """Atomically insert a ``planned`` batch together with its group rows.
+
+    Holding the process-wide write lock for both inserts guarantees the
+    background worker can never claim the batch before its groups exist.
+    """
+    ts = _now()
+    with _lock, connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO ci_batches(source_job_id, sequence_json,
+                                      forbidden_json, process_limit,
+                                      timeout_seconds, status, plan_json,
+                                      conflict_json, note,
+                                      created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'planned', ?, NULL, ?, ?, ?)""",
+            (
+                source_job_id,
+                json.dumps(sequence, ensure_ascii=False),
+                json.dumps(forbidden or [], ensure_ascii=False),
+                process_limit, timeout_seconds,
+                json.dumps(groups, ensure_ascii=False),
+                note, ts, ts,
+            ),
+        )
+        batch_id = cur.lastrowid
+        for index, cases in enumerate(groups):
+            conn.execute(
+                """INSERT INTO ci_batch_groups(batch_id, group_index, label,
+                                                cases_json, status,
+                                                created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
+                (batch_id, index, f"第 {index + 1} 组",
+                 json.dumps(cases, ensure_ascii=False), ts, ts),
+            )
+        return batch_id
+
+
+def update_ci_batch(batch_id: int, **fields) -> None:
+    if not fields:
+        return
+    fields["updated_at"] = _now()
+    assignments = ", ".join(f"{k}=?" for k in fields)
+    values = list(fields.values())
+    values.append(batch_id)
+    with _lock, connect() as conn:
+        conn.execute(f"UPDATE ci_batches SET {assignments} WHERE id=?", values)
+
+
+def next_planned_ci_batch() -> sqlite3.Row | None:
+    """Atomically claim one planned CI batch for parallel group execution."""
+    with _lock, connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM ci_batches WHERE status='planned' ORDER BY id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE ci_batches SET status='running', updated_at=? WHERE id=?",
+            (_now(), row["id"]),
+        )
+        return row
+
+
+def create_ci_groups(batch_id: int, groups: list[list[str]]) -> list[int]:
+    """Persist the planned groups as pending rows; return their ids."""
+    ts = _now()
+    ids: list[int] = []
+    with _lock, connect() as conn:
+        for index, cases in enumerate(groups):
+            cur = conn.execute(
+                """INSERT INTO ci_batch_groups(batch_id, group_index, label,
+                                                cases_json, status,
+                                                created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
+                (batch_id, index, f"第 {index + 1} 组",
+                 json.dumps(cases, ensure_ascii=False), ts, ts),
+            )
+            ids.append(cur.lastrowid)
+    return ids
+
+
+def list_ci_groups(batch_id: int) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM ci_batch_groups WHERE batch_id=? ORDER BY group_index",
+            (batch_id,),
+        ).fetchall()
+
+
+def get_ci_group(group_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM ci_batch_groups WHERE id=?", (group_id,)
+        ).fetchone()
+
+
+def update_ci_group(group_id: int, **fields) -> None:
+    if not fields:
+        return
+    fields["updated_at"] = _now()
+    assignments = ", ".join(f"{k}=?" for k in fields)
+    values = list(fields.values())
+    values.append(group_id)
+    with _lock, connect() as conn:
+        conn.execute(
+            f"UPDATE ci_batch_groups SET {assignments} WHERE id=?", values
+        )

@@ -7,7 +7,7 @@ import time
 
 from flask import Flask, abort, redirect, render_template, request, url_for
 
-from . import config, database, discovery, engine
+from . import ci_batch, ci_routes, config, database, discovery, engine
 
 worker_started = False
 _worker_lock = threading.Lock()
@@ -39,6 +39,8 @@ def create_app() -> Flask:
     app = Flask(__name__)
     database.init_db()
     ensure_worker()
+    ci_batch.ensure_ci_worker()
+    app.register_blueprint(ci_routes.bp)
 
     @app.route("/")
     def index():

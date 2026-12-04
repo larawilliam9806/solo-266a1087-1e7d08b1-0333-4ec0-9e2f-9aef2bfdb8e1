@@ -36,7 +36,13 @@
     .pill.timeout, .pill.crashed, .pill.target_not_run,
     .pill.inconclusive, .pill.budget_exhausted {
       background: #fef3c7; color: var(--warn); }
-    .pill.queued, .pill.running { background: #dbeafe; color: var(--accent); }
+    .pill.queued, .pill.running, .pill.planned { background: #dbeafe; color: var(--accent); }
+    .pill.ready { background: #dcfce7; color: var(--ok); }
+    .pill.conflict { background: #fee2e2; color: var(--bad); }
+    .pill.pending { background: #e5e7eb; color: #374151; }
+    .pill.fail { background: #fee2e2; color: var(--bad); }
+    .pill.error, .pill.missing { background: #fee2e2; color: var(--bad); }
+    .pill.skip { background: #fef3c7; color: var(--warn); }
     .pill.failed { background: #e5e7eb; color: #374151; }
     .builder { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
     select { width: 100%; min-height: 260px; }
@@ -51,13 +57,42 @@
     button.action { background: var(--accent); color: #fff; border: 0;
       border-radius: 8px; padding: 9px 18px; font-size: 14px; cursor: pointer; }
     button.secondary { background: #fff; color: var(--accent);
-      border: 1px solid var(--accent); }
+      border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px;
+      font-size: 13px; cursor: pointer; }
+    button.secondary:disabled { opacity: .45; cursor: not-allowed; }
     input[type=number], select.single { padding: 7px 9px; border: 1px solid
       var(--line); border-radius: 8px; font-size: 14px; }
     .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr));
       gap: 14px; margin: 14px 0; }
     label.field { display: flex; flex-direction: column; gap: 5px;
       font-size: 13px; font-weight: 600; }
+    .radio-row { display: flex; gap: 18px; align-items: center; padding-top: 4px; }
+    .radio-row label { display: inline-flex; gap: 6px; align-items: center;
+      font-weight: 600; font-size: 14px; cursor: pointer; }
+    .counter { font-size: 13px; font-weight: 600; }
+    .counter.over { color: var(--bad); }
+    .conflict-banner { border: 1px solid #fca5a5; background: #fef2f2;
+      color: #7f1d1d; border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
+    .ready-banner { border: 1px solid #86efac; background: #f0fdf4;
+      color: #14532d; border-radius: 10px; padding: 14px 16px; margin: 12px 0;
+      font-weight: 600; }
+    .fail-banner { border: 1px solid #fcd34d; background: #fffbeb;
+      color: #78350f; border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
+    .group-grid { display: grid; grid-template-columns: repeat(auto-fit,
+      minmax(340px, 1fr)); gap: 14px; }
+    .group-card { border: 1px solid var(--line); border-radius: 10px;
+      padding: 12px 14px; background: #fcfcfd; }
+    .group-card h3 { margin: 0 0 8px; font-size: 15px; display: flex;
+      justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    ol.case-list { margin: 0; padding-left: 22px; }
+    ol.case-list li { padding: 3px 0; font-size: 12.5px;
+      display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+    .case-out { white-space: nowrap; }
+    .group-meta { font-size: 12px; color: var(--muted); margin-top: 8px;
+      word-break: break-all; }
+    .chain { background: #f9fafb; border: 1px solid var(--line); border-radius: 8px;
+      padding: 10px; font-size: 12.5px; white-space: pre-wrap; }
+    .nav-link-active { color: #fff !important; }
     .seq { margin: 4px 0; }
     .seq .t { color: var(--accent); font-weight: 700; }
     .fp { background: #f9fafb; border: 1px solid var(--line); border-radius: 8px;
@@ -71,7 +106,10 @@
 <body>
   <header>
     <strong>unittest 顺序依赖最小化排查台</strong>
-    <span style="margin-left:20px"><a href="{{ url_for('index') }}">新建/列表</a></span>
+    <span style="margin-left:20px">
+      <a href="{{ url_for('index') }}">新建/列表</a>
+      <a href="{{ url_for('ci.index') }}">CI 分批验证</a>
+    </span>
   </header>
   <main>{% block body %}{% endblock %}</main>
 </body>

@@ -4,6 +4,11 @@
 <div class="card">
   <h1>任务 #{{ job.id }}
     <span class="pill {{ job.status }}">{{ job.status }}</span>
+    {% if job.status == 'reproduced' and job.shortest %}
+    <a class="action" style="text-decoration:none;font-size:13px;padding:6px 14px;float:right"
+       href="{{ url_for('ci.index', source_job=job.id) }}">
+      用此复现序列做 CI 分批 →</a>
+    {% endif %}
   </h1>
   <p class="muted">创建于 {{ job.created_at }} · 更新于 {{ job.updated_at }}
     · 试跑上限 {{ job.max_attempts }} · 单次超时 {{ job.timeout_seconds }}s</p>

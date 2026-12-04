@@ -1,0 +1,254 @@
+{% extends "base.html" %}
+{% block title %}CI 分批验证{% endblock %}
+{% block body %}
+<div class="card">
+  <h1>CI 分批验证 <span class="muted" style="font-size:13px;font-weight:400">
+    顺序依赖修好前，把这批用例拆到 2–3 个独立进程并行跑齐</span></h1>
+  <p class="muted">
+    先选取一条<strong>已逐项验证的复现序列</strong>（来自状态为
+    <code>reproduced</code> 的最小化任务）载入，再把执行顺序调整为最多
+    <strong>{{ max_cases }}</strong> 个<strong>不同</strong>用例，并选择可用进程数上限
+    <strong>2 或 3</strong>。系统求解分组：每个用例只进一组、组内保持输入顺序，
+    且<strong>任何一组都不能按原复现顺序完整包含那条复现序列</strong>。
+    无解时直接提示冲突且不启动试跑；有解后各组用独立解释器进程和独立临时目录并行验证，
+    只有全部用例实际执行并通过，清单才会标记为「可供 CI 使用」。
+  </p>
+
+  <form method="post" action="{{ url_for('ci.create_batch') }}" id="ciForm">
+    <div class="chain" style="background:#f8faff;margin-bottom:14px">
+      <strong>① 选择已逐项验证的复现序列</strong>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px">
+        <select id="verifiedSelect" class="single"
+                style="min-height:auto;flex:1;min-width:340px">
+          <option value="">-- 选择复现序列（库中 {{ verified|length }} 条已验证序列）--</option>
+          {% for v in verified %}
+          <option value="{{ v.job_id }}">
+            任务 #{{ v.job_id }} · {{ v.length }} 个用例 · {{ v.created_at }}
+            {% if not v.all_necessary %}· 逐项验证不完整{% endif %}
+          </option>
+          {% endfor %}
+        </select>
+        <button type="button" class="secondary" onclick="loadVerified()">载入序列 →</button>
+        {% if sample_chain %}
+        <button type="button" class="secondary" onclick="loadSample()">填入内置样例链（04→05→06）</button>
+        {% endif %}
+        <a class="btnlink" href="{{ url_for('index') }}" style="align-self:center">先跑最小化排查？→</a>
+      </div>
+      <div id="constraintBox" style="margin-top:10px"></div>
+    </div>
+
+    <div class="builder">
+      <div>
+        <h2>② 可用用例（双击或点按钮加入顺序表）</h2>
+        <select id="pool" multiple size="16">
+          {% for tid in test_ids %}<option value="{{ tid }}">{{ tid }}</option>{% endfor %}
+        </select>
+        <div style="margin-top:8px">
+          <button class="secondary" type="button" onclick="addSelected()">加入顺序 →</button>
+          <button class="secondary" type="button" onclick="addAll()">全部加入（按发现顺序）</button>
+        </div>
+      </div>
+      <div>
+        <h2>③ 执行顺序（组内沿用此顺序，可上下移动）</h2>
+        <div id="chips" class="chip-row">
+          <span class="muted" id="emptyHint">尚未选择用例</span>
+        </div>
+        <div style="margin-top:8px">
+          <button class="secondary" type="button" onclick="move(-1)">↑ 上移</button>
+          <button class="secondary" type="button" onclick="move(1)">↓ 下移</button>
+          <button class="secondary" type="button" onclick="removeSelected()">移除选中</button>
+          <button class="secondary" type="button" onclick="sortByDiscovery()">按发现顺序排序</button>
+          <button class="secondary" type="button" onclick="clearAll()">清空</button>
+        </div>
+        <div class="counter" id="counter" style="margin-top:8px"></div>
+        <div class="muted" id="warnLine" style="color:var(--bad);min-height:18px;margin-top:4px"></div>
+        <input type="hidden" name="sequence_order" id="sequenceOrder" value="">
+        <input type="hidden" name="forbidden_order" id="forbiddenOrder" value="">
+        <input type="hidden" name="source_job_id" id="sourceJobId" value="{{ source_job_id if source_job_id is not none else '' }}">
+      </div>
+    </div>
+
+    <div class="form-grid" style="grid-template-columns: repeat(2, minmax(0,1fr));">
+      <label class="field">④ 可用进程数上限（2 或 3）
+        <span class="radio-row">
+          {% for lim in allowed_limits %}
+          <label><input type="radio" name="process_limit" value="{{ lim }}"
+            {% if initial_limit == lim or (initial_limit is none and lim == 2) %}checked{% endif %}>
+            {{ lim }} 个进程</label>
+          {% endfor %}
+        </span>
+      </label>
+      <label class="field">⑤ 每组单进程超时（秒，1–3600）
+        <input type="number" name="timeout_seconds" min="1" max="3600"
+               value="{{ default_timeout }}" required>
+      </label>
+    </div>
+
+    <button class="action" type="submit">计算可行分组并并行试跑</button>
+    <p class="muted" style="margin-top:8px">
+      提交后先做分组求解：若在所选进程上限下无可行分组，页面会显示冲突原因，
+      <strong>不会启动任何试跑进程</strong>。
+    </p>
+  </form>
+</div>
+
+<div class="card">
+  <h2>CI 分批清单历史</h2>
+  {% if batches %}
+  <table>
+    <thead><tr><th>#</th><th>来源序列任务</th><th>用例数</th><th>进程上限</th>
+      <th>组数</th><th>状态</th><th>创建时间</th></tr></thead>
+    <tbody>
+    {% for b in batches %}
+      <tr>
+        <td><a href="{{ url_for('ci.batch_detail', batch_id=b.id) }}">{{ b.id }}</a></td>
+        <td class="mono">{{ ('#' ~ b.source_job_id) if b.source_job_id else '—（手动/样例链）' }}</td>
+        <td>{{ b.sequence|length }}</td>
+        <td>{{ b.process_limit }}</td>
+        <td>{{ b.group_count or '—' }}</td>
+        <td><span class="pill {{ b.status }}">
+          {{ {'conflict':'冲突·未试跑','planned':'已计划','running':'试跑中',
+              'ready':'可供 CI','failed':'未通过'}.get(b.status, b.status) }}
+        </span></td>
+        <td class="muted">{{ b.created_at }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">还没有 CI 分批清单。先在上方载入一条已验证复现序列并提交。</p>{% endif %}
+</div>
+
+<script>
+const TEST_IDS = {{ test_ids | tojson }};
+const VERIFIED = {{ verified | tojson }};
+const SAMPLE_CHAIN = {{ sample_chain | tojson }};
+const MAX_CASES = {{ max_cases }};
+let order = {{ initial_order | tojson }};
+let forbidden = {{ initial_forbidden | tojson }};
+let sourceJobId = {{ source_job_id if source_job_id is not none else 'null' }};
+let selectedChip = null;
+let warnTimer = null;
+
+function warn(msg) {
+  const el = document.getElementById('warnLine');
+  el.textContent = msg || '';
+  if (warnTimer) clearTimeout(warnTimer);
+  if (msg) warnTimer = setTimeout(() => { el.textContent = ''; }, 4000);
+}
+
+function sync() {
+  document.getElementById('sequenceOrder').value = order.join(',');
+  document.getElementById('forbiddenOrder').value = forbidden.join(',');
+  document.getElementById('sourceJobId').value = sourceJobId === null ? '' : sourceJobId;
+
+  const counter = document.getElementById('counter');
+  counter.textContent = `已选 ${order.length} / ${MAX_CASES} 个不同用例`;
+  counter.className = 'counter' + (order.length > MAX_CASES ? ' over' : '');
+
+  const box = document.getElementById('chips');
+  box.innerHTML = '';
+  if (order.length === 0) {
+    const s = document.createElement('span');
+    s.className = 'muted'; s.id = 'emptyHint';
+    s.textContent = '尚未选择用例';
+    box.appendChild(s);
+  }
+  order.forEach((tid, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    if (tid === selectedChip) chip.style.outline = '2px solid #2563eb';
+    chip.onclick = () => { selectedChip = tid; sync(); };
+    const pos = document.createElement('span');
+    pos.className = 'pos mono'; pos.textContent = (i + 1);
+    const name = document.createElement('span'); name.className = 'mono';
+    name.textContent = tid;
+    const x = document.createElement('button'); x.type = 'button';
+    x.textContent = '×'; x.title = '移除';
+    x.onclick = (e) => { e.stopPropagation(); removeOne(tid); };
+    chip.append(pos, name, x);
+    box.appendChild(chip);
+  });
+
+  const cb = document.getElementById('constraintBox');
+  if (forbidden.length) {
+    cb.innerHTML = '<strong>分组约束（禁止任一组完整包含此复现序列）：</strong>'
+      + '<div class="mono" style="margin-top:4px">'
+      + forbidden.map((t, i) => (i + 1) + '. ' + t).join('<br>')
+      + '</div>'
+      + '<div style="margin-top:6px"><button type="button" class="secondary" '
+      + 'onclick="clearConstraint()">清除约束（改为无复现链的均衡分组）</button></div>';
+  } else {
+    cb.innerHTML = '<span class="muted">当前未锁定复现约束：将只按 2/3 组做均衡分片；'
+      + '正式 CI 用途建议从上方选择一条已逐项验证的复现序列。</span>';
+  }
+}
+
+function canAdd(n) {
+  if (order.length + n > MAX_CASES) {
+    warn(`每批最多 ${MAX_CASES} 个不同用例（当前 ${order.length}），请先移除部分用例`);
+    return false;
+  }
+  return true;
+}
+function addIds(ids) {
+  const fresh = ids.filter(t => !order.includes(t));
+  if (!canAdd(fresh.length)) return;
+  order.push(...fresh);
+  sync();
+}
+function addSelected() {
+  addIds(Array.from(document.getElementById('pool').selectedOptions).map(o => o.value));
+}
+function addAll() { addIds(TEST_IDS); }
+function removeOne(tid) {
+  order = order.filter(x => x !== tid);
+  if (selectedChip === tid) selectedChip = null;
+  sync();
+}
+function removeSelected() { if (selectedChip) removeOne(selectedChip); }
+function clearAll() { order = []; selectedChip = null; sync(); }
+function clearConstraint() { forbidden = []; sourceJobId = null; sync(); }
+function sortByDiscovery() {
+  const rank = (t) => { const i = TEST_IDS.indexOf(t); return i === -1 ? Number.MAX_SAFE_INTEGER : i; };
+  order.sort((a, b) => rank(a) - rank(b));
+  sync();
+}
+function move(dir) {
+  if (!selectedChip) return;
+  const i = order.indexOf(selectedChip);
+  const j = i + dir;
+  if (j < 0 || j >= order.length) return;
+  [order[i], order[j]] = [order[j], order[i]];
+  sync();
+}
+function loadVerified() {
+  const sel = document.getElementById('verifiedSelect');
+  const id = parseInt(sel.value, 10);
+  if (!id) { warn('请先在下拉框中选择一条已验证序列'); return; }
+  const v = VERIFIED.find(x => x.job_id === id);
+  if (!v) return;
+  order = v.sequence.slice();
+  forbidden = v.sequence.slice();
+  sourceJobId = v.job_id;
+  selectedChip = null;
+  sync();
+  warn(`已载入任务 #${id} 的 ${v.length} 个用例；可继续增删/排序（上限 ${MAX_CASES}）`);
+  window.scrollTo({ top: document.getElementById('ciForm').offsetTop - 10, behavior: 'smooth' });
+}
+function loadSample() {
+  if (!SAMPLE_CHAIN.length) { warn('当前测试根目录下未发现内置样例链'); return; }
+  order = SAMPLE_CHAIN.slice();
+  forbidden = SAMPLE_CHAIN.slice();
+  sourceJobId = null;
+  selectedChip = null;
+  sync();
+  warn('已填入样例复现链 test_04 → test_05 → test_06，选择 2 或 3 进程后提交即可');
+}
+document.getElementById('pool').addEventListener('dblclick', addSelected);
+document.getElementById('ciForm').addEventListener('submit', (e) => {
+  if (order.length === 0) { e.preventDefault(); warn('请至少选择 1 个用例'); }
+  if (order.length > MAX_CASES) { e.preventDefault(); warn(`最多 ${MAX_CASES} 个用例`); }
+});
+sync();
+</script>
+{% endblock %}

@@ -1,5 +1,16 @@
 {% extends "base.html" %}
 {% block body %}
+<div class="card" style="background:#eef2ff;border-color:#c7d2fe">
+  <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
+    <div>
+      <strong>顺序依赖修好前，CI 还要跑齐这批用例？</strong>
+      <span class="muted">把已逐项验证的复现序列拆到 2–3 个独立进程组并行验证，
+        任一组都不得完整包含复现链；全部通过后清单标记为可供 CI 使用。</span>
+    </div>
+    <a class="action" style="text-decoration:none;white-space:nowrap"
+       href="{{ url_for('ci.index') }}">前往 CI 分批验证 →</a>
+  </div>
+</div>
 <div class="card">
   <h1>新建排查任务</h1>
   <p class="muted">测试根目录：<code>{{ test_root }}</code> · 共发现

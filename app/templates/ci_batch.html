@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block title %}CI 清单 #{{ b.id }}{% endblock %}
+{% block body %}
+<div class="card">
+  <h1>CI 分批清单 #{{ b.id }}
+    <span class="pill {{ b.status }}">{{ batch_status_labels.get(b.status, b.status) }}</span>
+  </h1>
+  <p class="muted">创建于 {{ b.created_at }} · 更新于 {{ b.updated_at }}
+    · 可用进程上限 {{ b.process_limit }} · 每组单进程超时 {{ b.timeout_seconds }}s
+    · 批次共 <strong>{{ b.sequence|length }}</strong> 个不同用例</p>
+  <table>
+    {% if b.source_job_id %}
+    <tr><th style="width:160px">来源已验证序列</th>
+      <td><a href="{{ url_for('job_detail', job_id=b.source_job_id) }}">最小化任务 #{{ b.source_job_id }}</a>
+        <span class="muted">（状态 reproduced，已逐项单删验证）</span></td></tr>
+    {% endif %}
+    <tr><th>批次执行顺序</th>
+      <td><div class="seq mono">
+        {% for s in b.sequence %}{{ s }}{% if not loop.last %} → {% endif %}{% endfor %}
+      </div></td></tr>
+    {% if b.forbidden %}
+    <tr><th>分组约束：禁止整组包含</th>
+      <td>
+        {% for chain in b.forbidden %}
+        <div class="chain mono" style="margin-bottom:6px">
+          {% for s in chain %}{{ s }}{% if not loop.last %} → {% endif %}{% endfor %}
+          <div class="muted" style="margin-top:4px">完整复现序列（{{ chain|length }} 个用例，按原复现顺序子序列匹配）</div>
+        </div>
+        {% endfor %}
+      </td></tr>
+    {% endif %}
+    {% if b.note %}<tr><th>说明</th><td>{{ b.note }}</td></tr>{% endif %}
+  </table>
+  {% if b.status in ('planned', 'running') %}
+  <p class="muted" id="pollHint">各组正在独立进程与临时目录中并行执行，页面每
+    {{ (poll_ms / 1000)|round(1) }} 秒自动刷新…</p>
+  <script>setTimeout(() => location.reload(), {{ poll_ms }});</script>
+  {% endif %}
+</div>
+
+{% if b.status == 'conflict' and b.conflict %}
+<div class="card">
+  <div class="conflict-banner">
+    <h2 style="margin:0 0 8px">⚠ 无可行分组：已提示冲突，未启动试跑</h2>
+    <p style="margin:0 0 10px">{{ b.conflict.reason }}</p>
+    <p class="muted" style="color:inherit;margin:0 0 10px">
+      所选进程上限：<strong>{{ b.conflict.tried_limit }}</strong> 个；
+      系统在枚举全部组归属后未找到满足约束的方案，因此没有创建任何执行进程。
+    </p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      {% if b.conflict.alternative_limit %}
+      <a class="action" style="text-decoration:none"
+         href="{{ url_for('ci.index', copy_batch=b.id, limit=b.conflict.alternative_limit) }}">
+        改用 {{ b.conflict.alternative_limit }} 个进程上限重新规划 →</a>
+      {% endif %}
+      <a class="secondary" style="text-decoration:none;display:inline-block"
+         href="{{ url_for('ci.index', copy_batch=b.id) }}">返回调整顺序 / 用例</a>
+      <a class="secondary" style="text-decoration:none;display:inline-block"
+         href="{{ url_for('ci.index') }}">回到 CI 构建页</a>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{% if groups %}
+<div class="card">
+  <h2>各组执行清单、耗时与结果（{{ groups|length }} 组并行，每组一个独立进程）</h2>
+  {% set total_cases = b.sequence|length %}
+  {% set executed = namespace(n=0) %}
+  {% set passed = namespace(n=0) %}
+  {% for g in groups %}
+    {% if g.result %}
+      {% for pc in g.result.per_case %}
+        {% if pc.ran %}{% set executed.n = executed.n + 1 %}{% endif %}
+        {% if pc.ran and pc.outcome == 'pass' %}{% set passed.n = passed.n + 1 %}{% endif %}
+      {% endfor %}
+    {% endif %}
+  {% endfor %}
+  <p class="muted">
+    实际执行 <strong>{{ executed.n }}/{{ total_cases }}</strong> 个用例，
+    通过 <strong style="color:var(--ok)">{{ passed.n }}</strong> 个；
+    组间使用各自的临时工作目录，互不共享进程内状态。
+  </p>
+  <div class="group-grid">
+    {% for g in groups %}
+    <div class="group-card">
+      <h3>
+        <span>{{ g.label }}
+          <span class="muted mono" style="font-weight:400">group_index={{ g.group_index }}</span>
+        </span>
+        <span class="pill {{ g.status }}">{{ group_status_labels.get(g.status, g.status) }}</span>
+      </h3>
+      <ol class="case-list">
+        {% for cid in g.cases %}
+          {% set pc = g.result.per_case[loop.index0] if g.result and g.result.per_case else none %}
+          <li>
+            <div style="min-width:0">
+              <div class="mono">{{ loop.index }}. {{ cid }}</div>
+              {% if pc and pc.location and pc.outcome != 'pass' %}
+              <div class="muted mono" style="color:var(--bad)">
+                {{ pc.exc_type }} @ {{ pc.location }}{% if pc.message %}: {{ pc.message }}{% endif %}
+              </div>
+              {% endif %}
+            </div>
+            <span class="case-out">
+              {% if pc %}
+                <span class="pill {{ pc.outcome if pc.outcome in ('pass','fail','error','skip','missing') else 'crashed' }}">{{ pc.outcome }}</span>
+              {% else %}
+                <span class="pill pending">等待执行</span>
+              {% endif %}
+            </span>
+          </li>
+        {% endfor %}
+      </ol>
+      <div class="group-meta">
+        组耗时：<strong>{{ ((g.duration_ms or 0) / 1000)|round(2) }}s</strong>
+        {% if g.pid %} · 进程 PID：<span class="mono">{{ g.pid }}</span>{% endif %}
+        {% if g.started_at %}<br>开始：{{ g.started_at }} → 结束：{{ g.finished_at or '…' }}{% endif %}
+        <br>临时工作目录：<span class="mono">{{ g.workdir or '—' }}</span>
+        <br>
+        <a class="btnlink" target="_blank"
+           href="{{ url_for('ci.group_output', batch_id=b.id, group_id=g.id) }}">查看该组完整输出 →</a>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{% if b.status == 'ready' %}
+<div class="card">
+  <div class="ready-banner">
+    ✅ 全部 {{ b.sequence|length }} 个用例都已<strong>实际执行并通过</strong>，
+    {{ groups|length }} 个组全部成功 —— 本清单已标记为
+    <strong>「可供 CI 使用（ci_ready）」</strong>。
+  </div>
+  <p style="margin-bottom:6px">可直接消费机器可读清单：
+    <a href="{{ url_for('ci.manifest', batch_id=b.id) }}" target="_blank">
+      GET {{ url_for('ci.manifest', batch_id=b.id) }}</a></p>
+  <button class="secondary" type="button" onclick="copyChecklist()">复制 CI 清单文本</button>
+</div>
+{% elif b.status == 'failed' %}
+<div class="card">
+  <div class="fail-banner">
+    ⛔ 清单<strong>未</strong>达到 CI 可用标准（仍有组失败、用例未实际执行或结果未判定），
+    因此<strong>不会</strong>标记为可供 CI 使用。请查看各组输出定位原因，
+    或回到构建页调整顺序 / 进程上限 / 用例后重新提交。
+  </div>
+  <p><a href="{{ url_for('ci.manifest', batch_id=b.id) }}" target="_blank">查看 manifest JSON →</a></p>
+</div>
+{% elif b.status in ('planned', 'running') %}
+<div class="card">
+  <p class="muted" style="margin:0">分组已落库，后台 worker 正在并行拉起独立进程；完成后本页会显示每组清单、耗时与结果。</p>
+</div>
+{% endif %}
+
+<script>
+const PLAN = {{ b.plan | tojson }};
+const BATCH_ID = {{ b.id }};
+function copyChecklist() {
+  const lines = ['CI batch #' + BATCH_ID + ' — 可供 CI 使用（ci_ready）'];
+  (PLAN || []).forEach((g, i) => {
+    lines.push('');
+    lines.push('Group ' + (i + 1) + ' (' + g.length + ' cases, in order):');
+    g.forEach((id, j) => lines.push('  ' + (j + 1) + '. ' + id));
+  });
+  const text = lines.join('\n');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => alert('CI 清单已复制到剪贴板'));
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); ta.remove(); alert('CI 清单已复制到剪贴板');
+  }
+}
+</script>
+{% endblock %}
